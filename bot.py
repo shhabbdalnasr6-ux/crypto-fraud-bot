@@ -5,21 +5,25 @@ import joblib
 import pandas as pd
 import sqlite3
 import threading
+import os
+import time
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
-# المفاتيح وعنوان محفظتك لاستلام الأرباح
 TELEGRAM_TOKEN = "9128223901:AAGeFa1KWlI-wrsLl0q56SzV1txKTiKryVc"
 ETHERSCAN_API_KEY = "8S5EXY72QCD8XPS6IT15WZY7DNJSNZA6CI"
-MY_USDT_WALLET = "ضع_هنا_عنوان_محفظتك_USDT_شبكة_TRC20_أو_BEP20"
+MY_USDT_WALLET = "TPr2e4FvrVhwp7jvPdNXUqEcDvmQRmsfdC"
 
-# خادم صغير في الخلفية لإبقاء استضافة Hugging Face نشطة 24 ساعة
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"Bot is running 24/7!")
 
-threading.Thread(target=lambda: HTTPServer(('0.0.0.0', 7860), HealthCheckHandler).serve_forever(), daemon=True).start()
+port = int(os.environ.get("PORT", 8080))
+threading.Thread(target=lambda: HTTPServer(('0.0.0.0', port), HealthCheckHandler).serve_forever(), daemon=True).start()
+
+# المنبّه الذي يزور البوت كل 10 دقائق ليمنعه من النوم
+threading.Thread(target=lambda: [time.sleep(600) or requests.get("https://onrender.com") for _ in iter(int, 1)], daemon=True).start()
 
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 model = joblib.load("fraud_model.pkl")
@@ -111,7 +115,7 @@ def check_wallet(message):
 def show_payment(call):
     msg = (
         f"💎 **الاشتراك الشهري غير المحدود (15 USDT)**\n\n"
-        f"1️⃣ حوّل مبلغ **15 USDT** إلى العنوان التالي:\n`{MY_USDT_WALLET}`\n\n"
+        f"1️⃣ حوّل مبلغ **15 USDT** عبر شبكة **Tron (TRC20)** إلى العنوان التالي:\n`{MY_USDT_WALLET}`\n\n"
         f"2️⃣ أرسل لقطة شاشة للتحويل مع رقم حسابك (ID): `{call.from_user.id}` إلى حساب الدعم الخاص بنا لتفعيل اشتراكك فوراً."
     )
     bot.send_message(call.message.chat.id, msg, parse_mode="Markdown")
