@@ -23,7 +23,7 @@ port = int(os.environ.get("PORT", 8080))
 threading.Thread(target=lambda: HTTPServer(('0.0.0.0', port), HealthCheckHandler).serve_forever(), daemon=True).start()
 
 # المنبّه الذي يزور البوت كل 10 دقائق ليمنعه من النوم
-threading.Thread(target=lambda: [time.sleep(600) or requests.get("https://crypto-fraud-bot.onrender.com") for _ in iter(int, 1)], daemon=True).start()
+threading.Thread(target=lambda: [time.sleep(600) or requests.get("https://onrender.com") for _ in iter(int, 1)], daemon=True).start()
 
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 model = joblib.load("fraud_model.pkl")
@@ -78,9 +78,18 @@ def check_wallet(message):
     bot.reply_to(message, "⏳ جاري سحب معاملات المحفظة وتحليلها بالذكاء الاصطناعي...")
 
     try:
-        # جلب آخر 100 معاملة فقط لتسريع الفحص ومنع التعليق
-        url = f"https://etherscan.io{address}&page=1&offset=100&sort=desc&apikey={ETHERSCAN_API_KEY}"
-        response = requests.get(url, timeout=15).json()
+        url = "https://etherscan.io"
+        params = {
+            "chainid": "1",
+            "module": "account",
+            "action": "txlist",
+            "address": address,
+            "page": "1",
+            "offset": "100",
+            "sort": "desc",
+            "apikey": ETHERSCAN_API_KEY
+        }
+        response = requests.get(url, params=params, timeout=15).json()
 
         if response.get("status") != "1":
             msg_err = response.get("result", "لم يتم العثور على معاملات")
