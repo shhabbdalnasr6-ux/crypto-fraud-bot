@@ -554,7 +554,7 @@ def inspect_smart_contract(contract_addr: str):
     }
 
 
-def compute_combined_risk(model_prob: float, info: dict, is_contract: bool) -> tuple[float, str]:
+def compute_combined_risk(model_prob: float, info: dict, is_contract: bool):
     total = max(info["total_txs"], 1)
     fail_ratio = info["failed_count"] / total
     diversity_ratio = info["counterparties_count"] / total
@@ -666,4 +666,238 @@ def analyze_wallet_details(address: str, txs: list, token_txs: list, is_contract
     info = {
         "model_prob": model_prob,
         "total_txs": len(txs),
-        "
+        "sent_count": len(sent_txs),
+        "received_count": len(received_txs),
+        "failed_count": len(failed_txs),
+        "eth_volume": total_eth_volume,
+        "counterparties_count": len(counterparties),
+        "token_tx_count": len(token_txs),
+        "tokens_count": len(tokens_seen),
+        "usdt_in": usdt_in,
+        "usdt_out": usdt_out,
+        "notes": notes,
+    }
+    prob, label = compute_combined_risk(model_prob, info, is_contract)
+    info["prob"] = prob
+    info["label"] = label
+    return info
+
+
+@bot.message_handler(commands=["start"])
+def welcome(message):
+    get_user(message.from_user.id)
+    text = (
+        "⚡ **أهلاً بك في كاشف الاحتيال ومحلل الأسواق الاحترافي!**\n\n"
+        "أرقام حقيقية من السوق والبلوكتشين، مؤشرات فنية واضحة، وسيناريوهات استرشادية بلا كلام إنشائي:\n\n"
+        "• **تحليل عملة رقمية:** `/crypto BTC` أو `/crypto SOL` (سعر اليوم، أمس، قبل شهر، الفروق، ضغط الشراء/البيع، وخلاصة استرشادية)\n"
+        "• **دراسة سهم:** `/stock AAPL` (سعر اليوم، أمس، قبل شهر، المتوسطات، RSI، MACD، دعم ومقاومة، وخلاصة استرشادية)\n"
+        "• **فحص عقد ذكي:** `/contract 0x...` (التوثيق، الـ Proxy، حجم الكود، وتنبيهات المخاطر)\n"
+        "• **فحص محفظة Ethereum:** أرسل العنوان `0x...` مباشرة (حتى 500 معاملة + تدفق التوكنات و`USDT`)\n\n"
+        "🎁 لديك **3 فحوصات مجانية** لتجربة البوت، ثم اشتراك شهري غير محدود بـ **15 USDT**."
+    )
+    bot.reply_to(message, text, parse_mode="Markdown")
+
+
+@bot.message_handler(commands=["vip"])
+def make_vip(message):
+    if not is_admin(message.from_user.id):
+        bot.reply_to(message, "❌ هذا الأمر مخصص لإدارة البوت فقط.")
+        return
+    try:
+        target_id = int(message.text.split()[1])
+        cursor.execute("INSERT OR IGNORE INTO users (user_id, checks, is_vip) VALUES (?, 0, 1)", (target_id,))
+        cursor.execute("UPDATE users SET is_vip=1 WHERE user_id=?", (target_id,))
+        conn.commit()
+        bot.reply_to(message, f"✅ تم تفعيل باقة المحترفين للعميل `{target_id}` بنجاح!", parse_mode="Markdown")
+        try:
+            bot.send_message(target_id, "🎉 تهانينا! تم تفعيل اشتراكك غير المحدود في البوت.")
+        except Exception:
+            pass
+    except Exception:
+        bot.reply_to(message, "❌ الصيغة الصحيحة: /vip 123456789")
+
+
+@bot.message_handler(commands=["stock"])
+def handle_stock(message):
+    parts = message.text.strip().split()
+    if len(parts) < 2:
+        bot.reply_to(message, "📌 اكتب رمز السهم بعد الأمر، مثال:\n`/stock AAPL`", parse_mode="Markdown")
+        return
+
+    symbol = parts[1].upper()
+    bot.reply_to(message, f"📊 جاري تجهيز التقرير الفني للسهم `{symbol}`...", parse_mode="Markdown")
+    try:
+        ok, res_data = fetch_yahoo_history(symbol, range_val="3mo", interval_val="1d")
+        if not ok:
+            bot.reply_to(message, f"⚠️ {res_data}", parse_mode="Markdown")
+            return
+        report = build_stock_report(symbol, res_data)
+        bot.reply_to(message, report, parse_mode="Markdown")
+    except Exception as e:
+        bot.reply_to(message, f"⚠️ تعذر تحليل السهم حالياً: {str(e)}")
+
+
+@bot.message_handler(commands=["crypto"])
+def handle_crypto(message):
+    parts = message.text.strip().split()
+    if len(parts) < 2:
+        bot.reply_to(message, "📌 اكتب رمز العملة بعد الأمر، مثال:\n`/crypto BTC` أو `/crypto SOL`", parse_mode="Markdown")
+        return
+
+    sym = parts[1].upper()
+    bot.reply_to(message, f"🪙 جاري تجهيز التقرير الشامل للعملة `{sym}`...", parse_mode="Markdown")
+    try:
+        ok, output = get_reliable_crypto_report(sym)
+        bot.reply_to(message, output, parse_mode="Markdown")
+    except Exception as e:
+        bot.reply_to(message, f"⚠️ تعذر تحليل العملة حالياً: {str(e)}")
+
+
+@bot.message_handler(commands=["contract"])
+def handle_contract(message):
+    parts = message.text.strip().split()
+    if len(parts) < 2:
+        bot.reply_to(
+            message,
+            "📌 أرسل عنوان العقد الذكي بعد الأمر، مثال:\n`/contract 0xdAC17F958D2ee523a2206206994597C13D831ec7`",
+            parse_mode="Markdown",
+        )
+        return
+
+    c_addr = parts[1].strip()
+    if not c_addr.startswith("0x") or len(c_addr) != 42:
+        bot.reply_to(message, "❌ عنوان العقد يجب أن يبدأ بـ `0x` وطوله 42 حرفاً.", parse_mode="Markdown")
+        return
+
+    bot.reply_to(message, f"🔎 جاري فحص العقد الذكي `{c_addr}`...", parse_mode="Markdown")
+    try:
+        info = inspect_smart_contract(c_addr)
+        if not info["has_code"]:
+            bot.reply_to(
+                message,
+                f"ℹ️ العنوان `{c_addr}` لا يحتوي على كود عقد ذكي منشور (غالباً محفظة مستخدم عادية EOA).",
+                parse_mode="Markdown",
+            )
+            return
+
+        ver_status = "✅ موثّق (Verified Source)" if info["is_verified"] else "⚠️ غير موثّق (Unverified Code)"
+        proxy_status = "نعم (قابل للترقية/Proxy)" if info["is_proxy"] else "لا (عقد مباشر)"
+        summary_note = (
+            "الكود المصدري منشور وموثّق على المستكشف، ومع ذلك تبقى مراجعة الصلاحيات والـ Proxy ضرورية."
+            if info["is_verified"]
+            else "الكود غير موثّق على المستكشف؛ يُنصح بمضاعفة الحذر قبل التفاعل بأموال حقيقية."
+        )
+
+        msg = (
+            f"📜 **تقرير فحص العقد الذكي**\n"
+            f"• العنوان: `{c_addr}`\n"
+            f"• اسم العقد: **{info['contract_name']}**\n"
+            f"• حالة الكود: {ver_status}\n"
+            f"• حجم الكود البرمجي: **{info['code_bytes']:,} بايت**\n"
+            f"• عقد وكيل (Proxy): **{proxy_status}**\n"
+            f"• إصدار المترجم: `{info['compiler']}`\n\n"
+            f"⚡ **خلاصة الفحص:**\n"
+            f"• {summary_note}\n\n"
+            f"⚖️ *تنويه شفافية: توثيق الكود لا يضمن خلوه من الثغرات أو المخاطر المالية؛ راجع الأذونات بعناية.*"
+        )
+        bot.reply_to(message, msg, parse_mode="Markdown")
+    except Exception as e:
+        bot.reply_to(message, f"⚠️ تعذر فحص العقد حالياً: {str(e)}")
+
+
+@bot.message_handler(func=lambda message: True)
+def check_wallet(message):
+    user_id = message.from_user.id
+    checks, is_vip = get_user(user_id)
+    unlimited = is_admin(user_id) or (is_vip == 1)
+
+    if not unlimited and checks >= 3:
+        markup = types.InlineKeyboardMarkup()
+        btn = types.InlineKeyboardButton("💳 اشترك الآن — 15 USDT شهرياً", callback_data="subscribe")
+        markup.add(btn)
+        bot.reply_to(
+            message,
+            "🔒 **أنهيت فحوصاتك المجانية الـ 3!**\n\n"
+            "إذا استفدت من دقة البيانات والتفاصيل في التحليل، فعّل اشتراكك الشهري غير المحدود واحصل على فحص مفتوح للمحافظ والعقود والأسواق.",
+            reply_markup=markup,
+            parse_mode="Markdown",
+        )
+        return
+
+    address = message.text.strip()
+    if not address.startswith("0x") or len(address) != 42:
+        bot.reply_to(
+            message,
+            "❌ أرسل عنوان محفظة Ethereum صحيح يبدأ بـ `0x`، أو استخدم `/crypto` أو `/stock` أو `/contract`.",
+            parse_mode="Markdown",
+        )
+        return
+
+    bot.reply_to(message, "⏳ جاري سحب معاملات المحفظة (حتى 500) والتوكنات وتحليلها...")
+
+    ok, payload = fetch_transactions(address, limit=500)
+    if not ok:
+        bot.reply_to(message, f"⚠️ تعذر جلب البيانات: {payload}")
+        return
+
+    is_contract = False
+    try:
+        c_info = inspect_smart_contract(address)
+        is_contract = bool(c_info.get("has_code"))
+    except Exception:
+        pass
+
+    token_txs = fetch_token_transfers(address, limit=200)
+
+    try:
+        info = analyze_wallet_details(address, payload, token_txs, is_contract=is_contract)
+    except Exception as e:
+        bot.reply_to(message, f"⚠️ حدث خطأ أثناء تحليل النموذج: {str(e)}")
+        return
+
+    if not unlimited:
+        checks += 1
+        cursor.execute("UPDATE users SET checks=? WHERE user_id=?", (checks, user_id))
+        conn.commit()
+        rem_text = f"\nℹ️ المحاولات المجانية المتبقية لك: **{max(0, 3 - checks)}**"
+    else:
+        rem_text = "\n♾️ صلاحية غير محدودة مفعّلة"
+
+    prob = info["prob"]
+    header = info["label"]
+    notes_formatted = "\n".join([f"• {n}" for n in info["notes"]])
+
+    result = (
+        f"{header}\n"
+        f"📊 مؤشر المخاطر التقديري: **{prob:.1f}%** *(النموذج الأساسي: {info['model_prob']:.1f}%)*\n\n"
+        f"📋 **تفاصيل النشاط (حتى {info['total_txs']} معاملة):**\n"
+        f"• الصادرة: **{info['sent_count']}** | الواردة: **{info['received_count']}** | الفاشلة: **{info['failed_count']}**\n"
+        f"• حجم ETH في العينة: **{info['eth_volume']:.4f} ETH**\n"
+        f"• أطراف/عقود متفاعلة: **{info['counterparties_count']}**\n"
+        f"• تحويلات التوكنات: **{info['token_tx_count']}** عبر **{info['tokens_count']}** رمز\n"
+        f"• تدفق USDT: وارد **{info['usdt_in']:,.2f}** | صادر **{info['usdt_out']:,.2f}**\n\n"
+        f"🔍 **ملاحظات التحليل:**\n{notes_formatted}"
+        f"{rem_text}\n"
+        f"⚖️ *تنويه شفافية: البيانات مأخوذة من سجل المعاملات الحقيقي على الشبكة، والمؤشر إرشادي وليس حكماً قطعياً.*"
+    )
+
+    bot.reply_to(message, result, parse_mode="Markdown")
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "subscribe")
+def show_payment(call):
+    msg = (
+        f"💎 **الاشتراك الشهري غير المحدود (15 USDT)**\n\n"
+        f"1️⃣ حوّل مبلغ **15 USDT** عبر شبكة **Tron (TRC20)** إلى العنوان التالي:\n`{MY_USDT_WALLET}`\n\n"
+        f"2️⃣ أرسل لقطة شاشة للتحويل مع رقم حسابك (ID): `{call.from_user.id}` إلى حساب الدعم لتفعيل اشتراكك فوراً."
+    )
+    bot.send_message(call.message.chat.id, msg, parse_mode="Markdown")
+
+
+print("Bot is running 24/7...")
+while True:
+    try:
+        bot.infinity_polling(skip_pending=True, timeout=25, long_polling_timeout=25)
+    except Exception as e:
+        print(f"Polling error: {e}")
+        time.sleep(5)
