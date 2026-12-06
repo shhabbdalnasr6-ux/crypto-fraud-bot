@@ -1,8 +1,8 @@
 import os
-import time
 import sqlite3
 import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import joblib
 import pandas as pd
@@ -93,6 +93,25 @@ def get_user(user_id: int):
     return row
 
 
+def fmt_price(val: float) -> str:
+    if val is None:
+        return "غير متاح"
+    if abs(val) < 0.01:
+        return f"{val:.6f}"
+    if abs(val) < 1:
+        return f"{val:.4f}"
+    return f"{val:,.2f}"
+
+
+def fmt_diff(curr: float, prev: float) -> str:
+    if prev is None or prev == 0:
+        return "غير متاح"
+    diff_val = curr - prev
+    diff_pct = (diff_val / prev) * 100.0
+    sign = "+" if diff_val >= 0 else ""
+    return f"{sign}{fmt_price(diff_val)} ({sign}{diff_pct:.2f}%)"
+
+
 def ema(series, period):
     if not series:
         return []
@@ -137,43 +156,49 @@ def calc_macd(closes):
     return macd_line[-1], signal_line[-1], hist
 
 
-def fetch_stock_series(ticker: str, range_val="3mo", interval_val="1d"):
+def fetch_yahoo_history(ticker: str, range_val="3mo", interval_val="1d"):
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
     params = {"range": range_val, "interval": interval_val}
     headers = {"User-Agent": "Mozilla/5.0"}
 
     res = requests.get(url, params=params, headers=headers, timeout=20)
     if res.status_code != 200:
-        return False, f"تعذر الوصول لبيانات السهم `{ticker}` (رمز الحالة {res.status_code})."
+        return False, f"تعذر الوصول لبيانات `{ticker}` (رمز الحالة {res.status_code})."
 
     data = res.json()
     chart = data.get("chart", {})
     results = chart.get("result")
     if not results:
-        err_desc = (chart.get("error") or {}).get("description", "رمز السهم غير موجود أو غير مدعوم.")
-        return False, f"لم يتم العثور على بيانات للسهم `{ticker}`: {err_desc}"
+        err_desc = (chart.get("error") or {}).get("description", "الرمز غير موجود أو غير مدعوم.")
+        return False, f"لم يتم العثور على بيانات لـ `{ticker}`: {err_desc}"
 
     item = results[0]
     meta = item.get("meta", {})
     quotes = ((item.get("indicators") or {}).get("quote") or [{}])[0]
+
     closes = [float(c) for c in (quotes.get("close") or []) if c is not None]
     highs = [float(h) for h in (quotes.get("high") or []) if h is not None]
     lows = [float(l) for l in (quotes.get("low") or []) if l is not None]
+    volumes = [float(v) for v in (quotes.get("volume") or []) if v is not None]
 
     if not closes:
-        return False, f"لا توجد بيانات سعرية كافية للسهم `{ticker}`."
+        return False, f"لا توجد بيانات إغلاق كافية لـ `{ticker}`."
 
-    current_price = float(meta.get("regularMarketPrice") or closes[-1])
-    prev_close = float(meta.get("chartPreviousClose") or (closes[-2] if len(closes) > 1 else current_price))
-    change_pct = ((current_price - prev_close) / prev_close * 100) if prev_close else 0.0
+    price_today = float(meta.get("regularMarketPrice") or closes[-1])
+    price_yesterday = float(closes[-2]) if len(closes) >= 2 else float(meta.get("chartPreviousClose") or price_today)
+    idx_month = max(0, len(closes) - 22)
+    price_month_ago = float(closes[idx_month]) if len(closes) > 1 else price_today
 
     return True, {
         "ticker": ticker,
         "currency": meta.get("currency", "USD"),
-        "current_price": current_price,
-        "change_pct": change_pct,
-        "high": max(highs) if highs else max(closes),
-        "low": min(lows) if lows else min(closes),
+        "price_today": price_today,
+        "price_yesterday": price_yesterday,
+        "price_month_ago": price_month_ago,
+        "high_3m": max(highs) if highs else max(closes),
+        "low_3m": min(lows) if lows else min(closes),
+        "last_volume": volumes[-1] if volumes else None,
+        "avg_volume_20": (sum(volumes[-20:]) / min(len(volumes), 20)) if volumes else None,
         "closes": closes,
     }
 
@@ -185,40 +210,77 @@ def build_stock_report(symbol: str, info: dict):
     rsi14 = calc_rsi(closes, 14)
     macd_val, signal_val, _ = calc_macd(closes)
 
-    price = info["current_price"]
-    fmt = ".4f" if price < 1 else ".2f"
+    recent_20 = closes[-20:] if len(closes) >= 20 else closes
+    support_20 = min(recent_20)
+    resistance_20 = max(recent_20)
 
-    if price > ma20 and ma20 >= ma50:
-        trend = "اتجاه صاعد إيجابي على المدى القصير والمتوسط"
-    elif price < ma20 and ma20 <= ma50:
-        trend = "اتجاه هابط أو ضغط بيعي على المدى القصير والمتوسط"
-    else:
-        trend = "حركة عرضية / تذبذب وانتظار تأكيد الاتجاه"
+    price = info["price_today"]
+    curr = info["currency"]
+
+    dist_to_high = ((info["high_3m"] - price) / info["high_3m"] * 100.0) if info["high_3m"] else 0.0
+    above_low = ((price - info["low_3m"]) / info["low_3m"] * 100.0) if info["low_3m"] else 0.0
 
     if rsi14 is None:
-        rsi_text = "غير متوفر"
+        rsi_str = "غير متوفر"
     elif rsi14 >= 70:
-        rsi_text = f"**{rsi14:.1f}** (تشبع شرائي محتمل)"
+        rsi_str = f"**{rsi14:.1f}** (تشبع شرائي)"
     elif rsi14 <= 30:
-        rsi_text = f"**{rsi14:.1f}** (تشبع بيعي محتمل)"
+        rsi_str = f"**{rsi14:.1f}** (تشبع بيعي)"
     else:
-        rsi_text = f"**{rsi14:.1f}** (منطقة متوازنة)"
+        rsi_str = f"**{rsi14:.1f}** (منطقة متوازنة)"
 
     if macd_val is not None and signal_val is not None:
-        macd_pos = "إيجابي (فوق خط الإشارة)" if macd_val >= signal_val else "سلبي (تحت خط الإشارة)"
-        macd_text = f"MACD: **{macd_val:.4f}** | Signal: **{signal_val:.4f}** ({macd_pos})"
+        macd_pos = "فوق خط الإشارة" if macd_val >= signal_val else "تحت خط الإشارة"
+        macd_str = f"**{macd_val:.4f}** ({macd_pos})"
     else:
-        macd_text = "غير متوفر لعدم كفاية الشموع"
+        macd_str = "غير متوفر"
+
+    vol_lines = ""
+    if info["last_volume"] is not None:
+        vol_lines += f"• حجم تداول آخر جلسة: **{info['last_volume']:,.0f}**"
+        if info["avg_volume_20"] and info["avg_volume_20"] > 0:
+            vol_ratio = info["last_volume"] / info["avg_volume_20"]
+            vol_lines += f" (**{vol_ratio:.2f}x** من متوسط 20 جلسة)"
+        vol_lines += "\n"
+
+    bull_pts = (1 if price > ma20 else 0) + (1 if ma20 >= ma50 else 0) + (1 if (rsi14 is not None and rsi14 >= 52) else 0)
+    bear_pts = (1 if price < ma20 else 0) + (1 if ma20 < ma50 else 0) + (1 if (rsi14 is not None and rsi14 <= 48) else 0)
+
+    if bull_pts > bear_pts:
+        headline_bias = "ميل إيجابي — الزخم الأقرب يميل لصالح المشترين"
+        watch_tip = (
+            f"مراقبة الثبات أعلى الدعم **{fmt_price(support_20)}** لاستهداف المقاومة **{fmt_price(resistance_20)}**، "
+            f"والحذر في حال كسر الدعم القريب."
+        )
+    elif bear_pts > bull_pts:
+        headline_bias = "ميل هابط / حذر — الضغط البيعي أوضح في القراءة الحالية"
+        watch_tip = (
+            f"مراقبة المقاومة **{fmt_price(resistance_20)}** كحاجز اختبار أول، والدعم **{fmt_price(support_20)}** كمنطقة متابعة "
+            f"مع عدم اعتبار أي مستوى ضماناً مطلقاً."
+        )
+    else:
+        headline_bias = "حركة متوازنة / تذبذب — انتظار إشارة اختراق أو كسر واضحة"
+        watch_tip = (
+            f"السعر محصور بين الدعم **{fmt_price(support_20)}** والمقاومة **{fmt_price(resistance_20)}**؛ "
+            f"الاختراق أو الكسر الواضح يحدد المسار التالي."
+        )
 
     return (
-        f"📈 **دراسة سهم: `{symbol}`** ({info['currency']})\n"
-        f"• السعر الحالي: **{price:{fmt}}** ({info['change_pct']:+.2f}%)\n"
-        f"• متوسط 20 (MA20): **{ma20:{fmt}}** | متوسط 50 (MA50): **{ma50:{fmt}}**\n"
-        f"• مدى 3 أشهر: أعلى **{info['high']:{fmt}}** — أدنى **{info['low']:{fmt}}**\n"
-        f"• مؤشر RSI (14): {rsi_text}\n"
-        f"• مؤشر MACD: {macd_text}\n"
-        f"• القراءة الفنية: **{trend}**\n\n"
-        f"💡 *ملاحظة: قراءة فنية مبسطة من بيانات السوق وليست توصية استثمارية.*"
+        f"📈 **تقرير السهم: `{symbol}`** ({curr})\n\n"
+        f"🗓 **سجل الأسعار الحقيقي:**\n"
+        f"• سعر اليوم (الحالي): **{fmt_price(price)} {curr}** (الفرق عن أمس: **{fmt_diff(price, info['price_yesterday'])}**)\n"
+        f"• سعر أمس: **{fmt_price(info['price_yesterday'])} {curr}**\n"
+        f"• سعر قبل شهر تقريباً: **{fmt_price(info['price_month_ago'])} {curr}** (الفرق خلال شهر: **{fmt_diff(price, info['price_month_ago'])}**)\n"
+        f"• مدى 3 أشهر: أعلى **{fmt_price(info['high_3m'])}** (أقل من القمة بـ **{dist_to_high:.1f}%**) — أدنى **{fmt_price(info['low_3m'])}** (أعلى من القاع بـ **{above_low:.1f}%**)\n"
+        f"{vol_lines}\n"
+        f"🧭 **المؤشرات الفنية:**\n"
+        f"• متوسط 20 (MA20): **{fmt_price(ma20)}** | متوسط 50 (MA50): **{fmt_price(ma50)}**\n"
+        f"• دعم قريب: **{fmt_price(support_20)}** | مقاومة قريبة: **{fmt_price(resistance_20)}**\n"
+        f"• مؤشر RSI (14): {rsi_str} | مؤشر MACD: {macd_str}\n\n"
+        f"⚡ **خلاصة القراءة والسيناريو الاسترشادي (غير مضمون):**\n"
+        f"• الحالة: **{headline_bias}**\n"
+        f"• ما يُراقب: {watch_tip}\n\n"
+        f"⚖️ *تنويه شفافية: الأسعار والبيانات التاريخية حقيقية من السوق، لكن حركة السوق المستقبلية غير مضمونة 100% وهذه قراءة فنية وليست توصية استثمارية.*"
     )
 
 
@@ -235,7 +297,7 @@ def get_reliable_crypto_report(symbol: str):
     cg_params = {
         "vs_currency": "usd",
         "ids": cg_id,
-        "price_change_percentage": "24h",
+        "price_change_percentage": "24h,30d",
     }
     cg_res = requests.get(cg_url, params=cg_params, headers=headers, timeout=20)
     if cg_res.status_code != 200 or not cg_res.text.strip():
@@ -248,13 +310,33 @@ def get_reliable_crypto_report(symbol: str):
     info = cg_data[0]
     price_today = float(info.get("current_price") or 0.0)
     change_24h = float(info.get("price_change_percentage_24h") or 0.0)
+    change_30d_raw = info.get("price_change_percentage_30d_in_currency")
     high_24h = float(info.get("high_24h") or price_today)
     low_24h = float(info.get("low_24h") or price_today)
     volume_24h = float(info.get("total_volume") or 0.0)
     market_cap = float(info.get("market_cap") or 0.0)
 
-    denom = 1.0 + (change_24h / 100.0)
-    price_yesterday = (price_today / denom) if denom != 0 else price_today
+    denom_24h = 1.0 + (change_24h / 100.0)
+    price_yesterday = (price_today / denom_24h) if denom_24h != 0 else price_today
+
+    closes_hist = []
+    try:
+        hist_url = f"https://api.coingecko.com/api/v3/coins/{cg_id}/market_chart"
+        hist_res = requests.get(hist_url, params={"vs_currency": "usd", "days": "35"}, headers=headers, timeout=20)
+        if hist_res.status_code == 200:
+            prices_arr = (hist_res.json() or {}).get("prices") or []
+            closes_hist = [float(p[1]) for p in prices_arr if len(p) >= 2 and p[1] is not None]
+    except Exception:
+        pass
+
+    if len(closes_hist) >= 2:
+        price_month_ago = closes_hist[0]
+    elif change_30d_raw is not None:
+        c30 = float(change_30d_raw)
+        denom_30 = 1.0 + (c30 / 100.0)
+        price_month_ago = (price_today / denom_30) if denom_30 != 0 else price_today
+    else:
+        price_month_ago = None
 
     buy_share_pct = None
     sell_share_pct = None
@@ -262,44 +344,69 @@ def get_reliable_crypto_report(symbol: str):
 
     try:
         kl_url = "https://api.binance.com/api/v3/klines"
-        kl_params = {"symbol": bn_pair, "interval": "1h", "limit": 24}
-        kl_res = requests.get(kl_url, params=kl_params, headers=headers, timeout=15)
+        kl_res = requests.get(kl_url, params={"symbol": bn_pair, "interval": "1h", "limit": 24}, headers=headers, timeout=15)
         if kl_res.status_code == 200:
             klines = kl_res.json()
             if isinstance(klines, list) and klines:
                 total_quote_vol = sum(float(k[7]) for k in klines)
                 taker_buy_quote_vol = sum(float(k[10]) for k in klines)
                 trades_count_24h = sum(int(k[8]) for k in klines)
-
                 if total_quote_vol > 0:
                     buy_share_pct = max(0.0, min(100.0, (taker_buy_quote_vol / total_quote_vol) * 100.0))
                     sell_share_pct = 100.0 - buy_share_pct
     except Exception:
         pass
 
-    volatility_pct = ((high_24h - low_24h) / low_24h * 100.0) if low_24h > 0 else 0.0
-    fmt = ".4f" if price_today < 1 else ".2f"
+    volatility_24h = ((high_24h - low_24h) / low_24h * 100.0) if low_24h > 0 else 0.0
+    vol_mcap_ratio = (volume_24h / market_cap * 100.0) if market_cap > 0 else 0.0
+
+    if price_month_ago is not None and price_month_ago > 0:
+        month_line = f"• سعر قبل شهر تقريباً: **{fmt_price(price_month_ago)} USD** (الفرق خلال شهر: **{fmt_diff(price_today, price_month_ago)}**)\n"
+    else:
+        month_line = "• سعر قبل شهر: غير متاح لحظياً من مصدر التاريخ\n"
 
     if buy_share_pct is not None and sell_share_pct is not None:
-        flow_section = (
-            f"• **ضغط الشراء (متغير):** **{buy_share_pct:.1f}%** مقابل ضغط بيع **{sell_share_pct:.1f}%** (حسب حجم التنفيذ الفوري 24 ساعة)\n"
-            f"• **عدد الصفقات المنفذة (24 ساعة):** **{trades_count_24h:,}** صفقة *(يمثل عدد الصفقات المنفذة، وليس عدداً حصرياً لأشخاص منفردين)*\n"
+        flow_lines = (
+            f"• ضغط الشراء الفوري (24h): **{buy_share_pct:.1f}%** مقابل ضغط بيع **{sell_share_pct:.1f}%**\n"
+            f"• عدد الصفقات المنفذة (24h): **{trades_count_24h:,}** صفقة *(يمثل عدد الصفقات المنفذة، وليس عدداً حصرياً لأشخاص منفردين)*\n"
         )
     else:
-        flow_section = "• **بيانات ضغط الشراء/البيع:** غير متاحة لحظياً من المصدر الثانوي، يُعتمد على سعر السوق وحجم التداول.\n"
+        flow_lines = "• بيانات ضغط الشراء/البيع الفوري: غير متاحة لحظياً، يُعتمد على حجم التداول.\n"
+
+    if change_24h > 0 and (buy_share_pct is None or buy_share_pct >= 50):
+        bias_title = "ميل شرائي نشط في المدى القريب"
+        scenario_text = (
+            f"الثبات أعلى **{fmt_price(price_yesterday)} USD** يدعم متابعة القمة اليومية عند **{fmt_price(high_24h)} USD**؛ "
+            f"والتراجع دون **{fmt_price(low_24h)} USD** يضعف الزخم اللحظي."
+        )
+    elif change_24h < 0 and (buy_share_pct is None or buy_share_pct < 50):
+        bias_title = "ضغط بيعي / تراجع قريب في المدى القصير"
+        scenario_text = (
+            f"البقاء دون **{fmt_price(high_24h)} USD** يبقي القاع اليومي **{fmt_price(low_24h)} USD** تحت المراقبة؛ "
+            f"والعودة فوق **{fmt_price(price_yesterday)} USD** تخفف الضغط."
+        )
+    else:
+        bias_title = "حركة متذبذبة / توازن بين العرض والطلب"
+        scenario_text = (
+            f"النطاق اليومي بين **{fmt_price(low_24h)} USD** و**{fmt_price(high_24h)} USD** هو الحد الفاصل القريب؛ "
+            f"انتظر تأكيد الاختراق أو الكسر مع حجم تداول واضح."
+        )
 
     report = (
-        f"🪙 **تحليل العملة: `{sym}`**\n\n"
-        f"💵 **الأسعار:**\n"
-        f"• سعر اليوم (الحالي): **{price_today:{fmt}} USD**\n"
-        f"• سعر أمس (تقديري من تغير 24h): **{price_yesterday:{fmt}} USD**\n"
-        f"• التغير خلال 24 ساعة: **{change_24h:+.2f}%**\n"
-        f"• مدى 24 ساعة: أعلى **{high_24h:{fmt}}** — أدنى **{low_24h:{fmt}}** (تذبذب متغير: **{volatility_pct:.2f}%**)\n\n"
+        f"🪙 **تقرير العملة: `{sym}`**\n\n"
+        f"🗓 **المسار السعري الحقيقي:**\n"
+        f"• سعر اليوم (الحالي): **{fmt_price(price_today)} USD** (الفرق عن أمس: **{fmt_diff(price_today, price_yesterday)}**)\n"
+        f"• سعر أمس: **{fmt_price(price_yesterday)} USD**\n"
+        f"{month_line}"
+        f"• مدى 24 ساعة: أعلى **{fmt_price(high_24h)} USD** — أدنى **{fmt_price(low_24h)} USD** (تذبذب **{volatility_24h:.2f}%**)\n\n"
         f"📊 **السيولة والنشاط:**\n"
-        f"• حجم التداول (24 ساعة): **${volume_24h:,.0f}**\n"
+        f"• حجم التداول (24h): **${volume_24h:,.0f}** (نسبة السيولة للقيمة السوقية: **{vol_mcap_ratio:.2f}%**)\n"
         f"• القيمة السوقية: **${market_cap:,.0f}**\n"
-        f"{flow_section}\n"
-        f"📌 *تنويه: الأسعار وحجوم التداول من واجهات سوق عامة؛ لا توجد جهة عامة تمنح إحصاءً دقيقاً 100% لعدد الأشخاص المشترين والبائعين في كل المنصات معاً، وهذه القراءة تحليلية وليست توصية استثمارية.*"
+        f"{flow_lines}\n"
+        f"⚡ **خلاصة القراءة والسيناريو الاسترشادي (غير مضمون):**\n"
+        f"• الحالة: **{bias_title}**\n"
+        f"• ما يُراقب: {scenario_text}\n\n"
+        f"⚖️ *تنويه شفافية: الأسعار والبيانات التاريخية حقيقية من السوق، ولا توجد جهة تقدم توقعاً مضموناً 100% للسوق؛ هذا التقرير للمساعدة التحليلية وليس نصيحة مالية.*"
     )
     return True, report
 
@@ -447,20 +554,39 @@ def inspect_smart_contract(contract_addr: str):
     }
 
 
-def compute_combined_risk(model_prob: float, info: dict, is_contract: bool) -> float:
+def compute_combined_risk(model_prob: float, info: dict, is_contract: bool) -> tuple[float, str]:
     total = max(info["total_txs"], 1)
     fail_ratio = info["failed_count"] / total
     diversity_ratio = info["counterparties_count"] / total
+    sent_ratio = info["sent_count"] / total
 
-    adjustment = 0.0
-    if fail_ratio > 0.15:
-        adjustment += 6.0
-    if diversity_ratio < 0.05 and total >= 20:
-        adjustment += 5.0
+    behavioral_score = 25.0
+    behavioral_score += min(30.0, fail_ratio * 120.0)
+    if diversity_ratio < 0.08 and total >= 20:
+        behavioral_score += 20.0
+    elif diversity_ratio > 0.40:
+        behavioral_score -= 10.0
+    if sent_ratio > 0.85 and total >= 15:
+        behavioral_score += 12.0
+    if info["usdt_in"] > 50000 or info["eth_volume"] > 50:
+        behavioral_score -= 5.0
+
+    behavioral_score = max(5.0, min(95.0, behavioral_score))
+
     if is_contract:
-        adjustment -= 8.0
+        final_score = round(behavioral_score * 0.7 + model_prob * 0.3, 1)
+        label = "📜 **عقد ذكي / بروتوكول (تحليل نشاط العقد)**"
+        return max(5.0, min(95.0, final_score)), label
 
-    return max(1.0, min(99.0, model_prob + adjustment))
+    final_score = round(model_prob * 0.4 + behavioral_score * 0.6, 1)
+    final_score = max(5.0, min(95.0, final_score))
+    if final_score >= 65:
+        label = "🔴 **تنبيه: نشاط يستدعي الحذر والفحص الإضافي**"
+    elif final_score >= 35:
+        label = "🟡 **مؤشر متوسط / نشاط مختلط**"
+    else:
+        label = "🟢 **نشاط منخفض الخطورة نسبياً في العينة**"
+    return final_score, label
 
 
 def analyze_wallet_details(address: str, txs: list, token_txs: list, is_contract: bool = False):
@@ -540,223 +666,4 @@ def analyze_wallet_details(address: str, txs: list, token_txs: list, is_contract
     info = {
         "model_prob": model_prob,
         "total_txs": len(txs),
-        "sent_count": len(sent_txs),
-        "received_count": len(received_txs),
-        "failed_count": len(failed_txs),
-        "eth_volume": total_eth_volume,
-        "counterparties_count": len(counterparties),
-        "token_tx_count": len(token_txs),
-        "tokens_count": len(tokens_seen),
-        "usdt_in": usdt_in,
-        "usdt_out": usdt_out,
-        "notes": notes,
-    }
-    info["prob"] = compute_combined_risk(model_prob, info, is_contract)
-    return info
-
-
-@bot.message_handler(commands=["start"])
-def welcome(message):
-    get_user(message.from_user.id)
-    bot.reply_to(
-        message,
-        "أهلاً بك في كاشف الاحتيال ومحلل الأسواق! 🛡️📈\n\n"
-        "• **فحص محفظة Ethereum:** أرسل عنوان المحفظة (يبدأ بـ `0x`) حتى 500 معاملة + تتبع التوكنات و`USDT`.\n"
-        "• **فحص عقد ذكي:** `/contract 0x...`\n"
-        "• **دراسة سهم (مع RSI و MACD):** `/stock AAPL`\n"
-        "• **تحليل عملة رقمية:** `/crypto BTC` أو `/crypto SOL`\n"
-        "• لديك **3 فحوصات مجانية** للمحافظ (وللمشرف صلاحية غير محدودة).",
-        parse_mode="Markdown",
-    )
-
-
-@bot.message_handler(commands=["vip"])
-def make_vip(message):
-    if not is_admin(message.from_user.id):
-        bot.reply_to(message, "❌ هذا الأمر مخصص لإدارة البوت فقط.")
-        return
-    try:
-        target_id = int(message.text.split()[1])
-        cursor.execute("INSERT OR IGNORE INTO users (user_id, checks, is_vip) VALUES (?, 0, 1)", (target_id,))
-        cursor.execute("UPDATE users SET is_vip=1 WHERE user_id=?", (target_id,))
-        conn.commit()
-        bot.reply_to(message, f"✅ تم تفعيل باقة المحترفين للعميل `{target_id}` بنجاح!", parse_mode="Markdown")
-        try:
-            bot.send_message(target_id, "🎉 تهانينا! تم تفعيل اشتراكك غير المحدود في البوت.")
-        except Exception:
-            pass
-    except Exception:
-        bot.reply_to(message, "❌ الصيغة الصحيحة: /vip 123456789")
-
-
-@bot.message_handler(commands=["stock"])
-def handle_stock(message):
-    parts = message.text.strip().split()
-    if len(parts) < 2:
-        bot.reply_to(message, "📌 اكتب رمز السهم بعد الأمر، مثال:\n`/stock AAPL`", parse_mode="Markdown")
-        return
-
-    symbol = parts[1].upper()
-    bot.reply_to(message, f"📊 جاري تحليل السهم `{symbol}` (السعر، المتوسطات، RSI، MACD)...", parse_mode="Markdown")
-    try:
-        ok, res_data = fetch_stock_series(symbol, range_val="3mo", interval_val="1d")
-        if not ok:
-            bot.reply_to(message, f"⚠️ {res_data}", parse_mode="Markdown")
-            return
-        report = build_stock_report(symbol, res_data)
-        bot.reply_to(message, report, parse_mode="Markdown")
-    except Exception as e:
-        bot.reply_to(message, f"⚠️ تعذر تحليل السهم حالياً: {str(e)}")
-
-
-@bot.message_handler(commands=["crypto"])
-def handle_crypto(message):
-    parts = message.text.strip().split()
-    if len(parts) < 2:
-        bot.reply_to(message, "📌 اكتب رمز العملة بعد الأمر، مثال:\n`/crypto BTC` أو `/crypto SOL`", parse_mode="Markdown")
-        return
-
-    sym = parts[1].upper()
-    bot.reply_to(message, f"🪙 جاري جلب بيانات `{sym}` المحدثة...", parse_mode="Markdown")
-    try:
-        ok, output = get_reliable_crypto_report(sym)
-        bot.reply_to(message, output, parse_mode="Markdown")
-    except Exception as e:
-        bot.reply_to(message, f"⚠️ تعذر تحليل العملة حالياً: {str(e)}")
-
-
-@bot.message_handler(commands=["contract"])
-def handle_contract(message):
-    parts = message.text.strip().split()
-    if len(parts) < 2:
-        bot.reply_to(
-            message,
-            "📌 أرسل عنوان العقد الذكي بعد الأمر، مثال:\n`/contract 0xdAC17F958D2ee523a2206206994597C13D831ec7`",
-            parse_mode="Markdown",
-        )
-        return
-
-    c_addr = parts[1].strip()
-    if not c_addr.startswith("0x") or len(c_addr) != 42:
-        bot.reply_to(message, "❌ عنوان العقد يجب أن يبدأ بـ `0x` وطوله 42 حرفاً.", parse_mode="Markdown")
-        return
-
-    bot.reply_to(message, f"🔎 جاري فحص العقد الذكي `{c_addr}`...", parse_mode="Markdown")
-    try:
-        info = inspect_smart_contract(c_addr)
-        if not info["has_code"]:
-            bot.reply_to(
-                message,
-                f"ℹ️ العنوان `{c_addr}` لا يحتوي على كود عقد ذكي منشور (غالباً محفظة مستخدم عادية EOA).",
-                parse_mode="Markdown",
-            )
-            return
-
-        ver_status = "✅ موثّق (Verified Source)" if info["is_verified"] else "⚠️ غير موثّق (Unverified Code)"
-        proxy_status = "نعم (قابل للترقية/Proxy)" if info["is_proxy"] else "لا (عقد مباشر)"
-
-        msg = (
-            f"📜 **تقرير فحص العقد الذكي**\n"
-            f"• العنوان: `{c_addr}`\n"
-            f"• اسم العقد: **{info['contract_name']}**\n"
-            f"• حالة الكود: {ver_status}\n"
-            f"• حجم الكود البرمجي: **{info['code_bytes']:,} بايت**\n"
-            f"• عقد وكيل (Proxy): **{proxy_status}**\n"
-            f"• إصدار المترجم: `{info['compiler']}`\n\n"
-            f"⚠️ *توثيق الكود لا يضمن خلوه من الثغرات أو المخاطر المالية؛ راجع الأذونات بعناية.*"
-        )
-        bot.reply_to(message, msg, parse_mode="Markdown")
-    except Exception as e:
-        bot.reply_to(message, f"⚠️ تعذر فحص العقد حالياً: {str(e)}")
-
-
-@bot.message_handler(func=lambda message: True)
-def check_wallet(message):
-    user_id = message.from_user.id
-    checks, is_vip = get_user(user_id)
-    unlimited = is_admin(user_id) or (is_vip == 1)
-
-    if not unlimited and checks >= 3:
-        markup = types.InlineKeyboardMarkup()
-        btn = types.InlineKeyboardButton("💳 طريقة الاشتراك (15 USDT)", callback_data="subscribe")
-        markup.add(btn)
-        bot.reply_to(
-            message,
-            "⚠️ **انتهت محاولاتك المجانية الـ 3!**\nللاستمرار في فحص المحافظ وحماية أموالك، اشترك في الباقة الشهرية غير المحدودة.",
-            reply_markup=markup,
-            parse_mode="Markdown",
-        )
-        return
-
-    address = message.text.strip()
-    if not address.startswith("0x") or len(address) != 42:
-        bot.reply_to(
-            message,
-            "❌ أرسل عنوان محفظة Ethereum صحيح يبدأ بـ `0x`، أو استخدم `/stock` أو `/crypto` أو `/contract`.",
-            parse_mode="Markdown",
-        )
-        return
-
-    bot.reply_to(message, "⏳ جاري سحب معاملات المحفظة (حتى 500) والتوكنات وتحليلها...")
-
-    ok, payload = fetch_transactions(address, limit=500)
-    if not ok:
-        bot.reply_to(message, f"⚠️ تعذر جلب البيانات: {payload}")
-        return
-
-    is_contract = False
-    try:
-        c_info = inspect_smart_contract(address)
-        is_contract = bool(c_info.get("has_code"))
-    except Exception:
-        pass
-
-    token_txs = fetch_token_transfers(address, limit=200)
-
-    try:
-        info = analyze_wallet_details(address, payload, token_txs, is_contract=is_contract)
-    except Exception as e:
-        bot.reply_to(message, f"⚠️ حدث خطأ أثناء تحليل النموذج: {str(e)}")
-        return
-
-    if not unlimited:
-        checks += 1
-        cursor.execute("UPDATE users SET checks=? WHERE user_id=?", (checks, user_id))
-        conn.commit()
-        rem_text = f"\nℹ️ المحاولات المجانية المتبقية لك: **{max(0, 3 - checks)}**"
-    else:
-        rem_text = "\n♾️ صلاحية غير محدودة مفعّلة"
-
-    prob = info["prob"]
-    header = "🔴 **تحذير: محفظة عالية الخطورة!**" if prob > 50 else "🟢 **المحفظة تبدو منخفضة الخطورة نسبياً**"
-    notes_formatted = "\n".join([f"• {n}" for n in info["notes"]])
-
-    result = (
-        f"{header}\n"
-        f"📊 مؤشر المخاطر التقديري: **{prob:.1f}%** *(النموذج الأساسي: {info['model_prob']:.1f}%)*\n\n"
-        f"📋 **تفاصيل النشاط (حتى {info['total_txs']} معاملة):**\n"
-        f"• الصادرة: **{info['sent_count']}** | الواردة: **{info['received_count']}** | الفاشلة: **{info['failed_count']}**\n"
-        f"• حجم ETH في العينة: **{info['eth_volume']:.4f} ETH**\n"
-        f"• أطراف/عقود متفاعلة: **{info['counterparties_count']}**\n"
-        f"• تحويلات التوكنات: **{info['token_tx_count']}** عبر **{info['tokens_count']}** رمز\n"
-        f"• تدفق USDT: وارد **{info['usdt_in']:,.2f}** | صادر **{info['usdt_out']:,.2f}**\n\n"
-        f"🔍 **ملاحظات التحليل:**\n{notes_formatted}"
-        f"{rem_text}\n"
-        f"⚠️ *مؤشر إرشادي مبني على عينة المعاملات وليس حكماً قطعياً.*"
-    )
-
-    bot.reply_to(message, result, parse_mode="Markdown")
-
-
-@bot.callback_query_handler(func=lambda call: call.data == "subscribe")
-def show_payment(call):
-    msg = (
-        f"💎 **الاشتراك الشهري غير المحدود (15 USDT)**\n\n"
-        f"1️⃣ حوّل مبلغ **15 USDT** عبر شبكة **Tron (TRC20)** إلى العنوان التالي:\n`{MY_USDT_WALLET}`\n\n"
-        f"2️⃣ أرسل لقطة شاشة للتحويل مع رقم حسابك (ID): `{call.from_user.id}` إلى حساب الدعم الخاص بنا لتفعيل اشتراكك فوراً."
-    )
-    bot.send_message(call.message.chat.id, msg, parse_mode="Markdown")
-
-
-print("✅ البوت يعمل الآن 24/7...")
-bot.infinity_polling()
+        "
