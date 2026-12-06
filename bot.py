@@ -9,9 +9,9 @@ import os
 import time
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
-TELEGRAM_TOKEN = "9128223901:AAGeFa1KWlI-wrsLl0q56SzV1txKTiKryVc"
-ETHERSCAN_API_KEY = "8S5EXY72QCD8XPS6IT15WZY7DNJSNZA6CI"
-MY_USDT_WALLET = "TPr2e4FvrVhwp7jvPdNXUqEcDvmQRmsfdC"
+TELEGRAM_TOKEN = "9128223901:AAGeFa1KWlI-wrsLl0q56SzV1txKTiKryVc".strip()
+ETHERSCAN_API_KEY = "8S5EXY72QCD8XPS6IT15WZY7DNJSNZA6CI".strip()
+MY_USDT_WALLET = "TPr2e4FvrVhwp7jvPdNXUqEcDvmQRmsfdC".strip()
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -89,16 +89,24 @@ def check_wallet(message):
             "sort": "desc",
             "apikey": ETHERSCAN_API_KEY
         }
-        response = requests.get(url, params=params, timeout=15).json()
+        headers = {"User-Agent": "Mozilla/5.0"}
+        res = requests.get(url, params=params, headers=headers, timeout=15)
 
-        if response.get("status") != "1":
+        if not res.text.strip().startswith("{"):
+            # مصدر احتياطي مجاني ومفتوح (Blockscout) إذا حظر Etherscan الطلب
+            backup_url = f"https://blockscout.com{address}&page=1&offset=100&sort=desc"
+            res = requests.get(backup_url, headers=headers, timeout=15)
+
+        response = res.json()
+
+        if response.get("status") != "1" or not isinstance(response.get("result"), list):
             msg_err = response.get("result", "لم يتم العثور على معاملات")
             bot.reply_to(message, f"⚠️ تعذر جلب البيانات: {msg_err}")
             return
 
         txs = response["result"]
-        sent_txs = [tx for tx in txs if tx["from"].lower() == address.lower()]
-        received_txs = [tx for tx in txs if tx["to"].lower() == address.lower()]
+        sent_txs = [tx for tx in txs if tx.get("from", "").lower() == address.lower()]
+        received_txs = [tx for tx in txs if tx.get("to", "").lower() == address.lower()]
 
         features = pd.DataFrame(0, index=[0], columns=model.feature_names_in_)
         if 'Sent tnx' in features.columns: features['Sent tnx'] = len(sent_txs)
