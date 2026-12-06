@@ -23,7 +23,7 @@ port = int(os.environ.get("PORT", 8080))
 threading.Thread(target=lambda: HTTPServer(('0.0.0.0', port), HealthCheckHandler).serve_forever(), daemon=True).start()
 
 # المنبّه الذي يزور البوت كل 10 دقائق ليمنعه من النوم
-threading.Thread(target=lambda: [time.sleep(600) or requests.get("https://onrender.com") for _ in iter(int, 1)], daemon=True).start()
+threading.Thread(target=lambda: [time.sleep(600) or requests.get("https://crypto-fraud-bot.onrender.com") for _ in iter(int, 1)], daemon=True).start()
 
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 model = joblib.load("fraud_model.pkl")
@@ -77,39 +77,45 @@ def check_wallet(message):
 
     bot.reply_to(message, "⏳ جاري سحب معاملات المحفظة وتحليلها بالذكاء الاصطناعي...")
 
-    url = f"https://etherscan.io{address}&startblock=0&endblock=99999999&sort=asc&apikey={ETHERSCAN_API_KEY}"
-    response = requests.get(url).json()
+    try:
+        # جلب آخر 100 معاملة فقط لتسريع الفحص ومنع التعليق
+        url = f"https://etherscan.io{address}&page=1&offset=100&sort=desc&apikey={ETHERSCAN_API_KEY}"
+        response = requests.get(url, timeout=15).json()
 
-    if response.get("status") != "1":
-        bot.reply_to(message, "⚠️ لم يتم العثور على معاملات لهذه المحفظة أو العنوان جديد تماماً.")
-        return
+        if response.get("status") != "1":
+            msg_err = response.get("result", "لم يتم العثور على معاملات")
+            bot.reply_to(message, f"⚠️ تعذر جلب البيانات: {msg_err}")
+            return
 
-    txs = response["result"]
-    sent_txs = [tx for tx in txs if tx["from"].lower() == address.lower()]
-    received_txs = [tx for tx in txs if tx["to"].lower() == address.lower()]
+        txs = response["result"]
+        sent_txs = [tx for tx in txs if tx["from"].lower() == address.lower()]
+        received_txs = [tx for tx in txs if tx["to"].lower() == address.lower()]
 
-    features = pd.DataFrame(0, index=[0], columns=model.feature_names_in_)
-    if 'Sent tnx' in features.columns: features['Sent tnx'] = len(sent_txs)
-    if 'Received Tnx' in features.columns: features['Received Tnx'] = len(received_txs)
-    if 'Total transactions (including tnx to create contract' in features.columns:
-        features['Total transactions (including tnx to create contract'] = len(txs)
+        features = pd.DataFrame(0, index=[0], columns=model.feature_names_in_)
+        if 'Sent tnx' in features.columns: features['Sent tnx'] = len(sent_txs)
+        if 'Received Tnx' in features.columns: features['Received Tnx'] = len(received_txs)
+        if 'Total transactions (including tnx to create contract' in features.columns:
+            features['Total transactions (including tnx to create contract'] = len(txs)
 
-    prob = model.predict_proba(features)[0][1] * 100
+        prob = model.predict_proba(features)[0][1] * 100
 
-    if is_vip == 0:
-        checks += 1
-        cursor.execute("UPDATE users SET checks=? WHERE user_id=?", (checks, user_id))
-        conn.commit()
-        rem_text = f"\nℹ️ المحاولات المجانية المتبقية لك: **{3 - checks}**"
-    else:
-        rem_text = "\n⭐ عضوية VIP غير محدودة"
+        if is_vip == 0:
+            checks += 1
+            cursor.execute("UPDATE users SET checks=? WHERE user_id=?", (checks, user_id))
+            conn.commit()
+            rem_text = f"\nℹ️ المحاولات المجانية المتبقية لك: **{3 - checks}**"
+        else:
+            rem_text = "\n⭐ عضوية VIP غير محدودة"
 
-    if prob > 50:
-        result = f"🔴 **تحذير: محفظة عالية الخطورة!**\n📊 نسبة الاحتيال المتوقعة: **{prob:.1f}%**\n🔄 إجمالي المعاملات: {len(txs)}{rem_text}"
-    else:
-        result = f"🟢 **المحفظة تبدو آمنة**\n📊 نسبة الخطورة: **{prob:.1f}%**\n🔄 إجمالي المعاملات: {len(txs)}{rem_text}"
+        if prob > 50:
+            result = f"🔴 **تحذير: محفظة عالية الخطورة!**\n📊 نسبة الاحتيال المتوقعة: **{prob:.1f}%**\n🔄 المعاملات المفحوصة: آخر {len(txs)} معاملة{rem_text}"
+        else:
+            result = f"🟢 **المحفظة تبدو آمنة**\n📊 نسبة الخطورة: **{prob:.1f}%**\n🔄 المعاملات المفحوصة: آخر {len(txs)} معاملة{rem_text}"
 
-    bot.reply_to(message, result, parse_mode="Markdown")
+        bot.reply_to(message, result, parse_mode="Markdown")
+
+    except Exception as e:
+        bot.reply_to(message, f"⚠️ حدث خطأ أثناء الفحص، حاول مرة أخرى: {str(e)}")
 
 @bot.callback_query_handler(func=lambda call: call.data == "subscribe")
 def show_payment(call):
