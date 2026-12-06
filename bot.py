@@ -1,38 +1,41 @@
-import telebot
-from telebot import types
-import requests
-import joblib
-import pandas as pd
-import sqlite3
-import threading
 import os
 import time
+import sqlite3
+import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
+
+import joblib
+import pandas as pd
+import requests
+import telebot
+from telebot import types
 
 TELEGRAM_TOKEN = "9128223901:AAGeFa1KWlI-wrsLl0q56SzV1txKTiKryVc".strip()
 ETHERSCAN_API_KEY = "8S5EXY72QCD8XPS6IT15WZY7DNJSNZA6CI".strip()
 MY_USDT_WALLET = "TPr2e4FvrVhwp7jvPdNXUqEcDvmQRmsfdC".strip()
 SERVICE_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://crypto-fraud-bot.onrender.com").rstrip("/")
 
+# صلاحية غير محدودة دائمة للأدمن
 ADMIN_IDS = {8786822700}
 
-CRYPTO_TICKER_MAP = {
-    "BTC": "BTC-USD",
-    "BITCOIN": "BTC-USD",
-    "ETH": "ETH-USD",
-    "ETHEREUM": "ETH-USD",
-    "SOL": "SOL-USD",
-    "SOLANA": "SOL-USD",
-    "BNB": "BNB-USD",
-    "XRP": "XRP-USD",
-    "ADA": "ADA-USD",
-    "DOGE": "DOGE-USD",
-    "AVAX": "AVAX-USD",
-    "LINK": "LINK-USD",
-    "MATIC": "POL-USD",
-    "POL": "POL-USD",
-    "TRX": "TRX-USD",
+COIN_ID_MAP = {
+    "BTC": ("bitcoin", "BTCUSDT"),
+    "BITCOIN": ("bitcoin", "BTCUSDT"),
+    "ETH": ("ethereum", "ETHUSDT"),
+    "ETHEREUM": ("ethereum", "ETHUSDT"),
+    "SOL": ("solana", "SOLUSDT"),
+    "SOLANA": ("solana", "SOLUSDT"),
+    "BNB": ("binancecoin", "BNBUSDT"),
+    "XRP": ("ripple", "XRPUSDT"),
+    "ADA": ("cardano", "ADAUSDT"),
+    "DOGE": ("dogecoin", "DOGEUSDT"),
+    "AVAX": ("avalanche-2", "AVAXUSDT"),
+    "LINK": ("chainlink", "LINKUSDT"),
+    "MATIC": ("polygon-ecosystem-token", "POLUSDT"),
+    "POL": ("polygon-ecosystem-token", "POLUSDT"),
+    "TRX": ("tron", "TRXUSDT"),
 }
+
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -40,8 +43,13 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"Bot is running 24/7!")
 
+
 port = int(os.environ.get("PORT", 8080))
-threading.Thread(target=lambda: HTTPServer(("0.0.0.0", port), HealthCheckHandler).serve_forever(), daemon=True).start()
+threading.Thread(
+    target=lambda: HTTPServer(("0.0.0.0", port), HealthCheckHandler).serve_forever(),
+    daemon=True,
+).start()
+
 
 def keep_awake():
     while True:
@@ -51,6 +59,7 @@ def keep_awake():
         except Exception:
             pass
 
+
 threading.Thread(target=keep_awake, daemon=True).start()
 
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
@@ -58,11 +67,15 @@ model = joblib.load("fraud_model.pkl")
 
 conn = sqlite3.connect("users.db", check_same_thread=False)
 cursor = conn.cursor()
-cursor.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, checks INTEGER DEFAULT 0, is_vip INTEGER DEFAULT 0)")
+cursor.execute(
+    "CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, checks INTEGER DEFAULT 0, is_vip INTEGER DEFAULT 0)"
+)
 conn.commit()
+
 
 def is_admin(user_id: int) -> bool:
     return int(user_id) in ADMIN_IDS
+
 
 def get_user(user_id: int):
     if is_admin(user_id):
@@ -79,6 +92,7 @@ def get_user(user_id: int):
         return 0, 0
     return row
 
+
 def ema(series, period):
     if not series:
         return []
@@ -87,6 +101,7 @@ def ema(series, period):
     for price in series[1:]:
         out.append(price * k + out[-1] * (1 - k))
     return out
+
 
 def calc_rsi(closes, period=14):
     if len(closes) <= period:
@@ -110,6 +125,7 @@ def calc_rsi(closes, period=14):
     rs = avg_gain / avg_loss
     return 100.0 - (100.0 / (1.0 + rs))
 
+
 def calc_macd(closes):
     if len(closes) < 26:
         return None, None, None
@@ -120,21 +136,22 @@ def calc_macd(closes):
     hist = macd_line[-1] - signal_line[-1]
     return macd_line[-1], signal_line[-1], hist
 
-def fetch_chart_series(ticker: str, range_val="3mo", interval_val="1d"):
+
+def fetch_stock_series(ticker: str, range_val="3mo", interval_val="1d"):
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
     params = {"range": range_val, "interval": interval_val}
     headers = {"User-Agent": "Mozilla/5.0"}
 
     res = requests.get(url, params=params, headers=headers, timeout=20)
     if res.status_code != 200:
-        return False, f"تعذر الوصول لبيانات `{ticker}` (رمز الحالة {res.status_code})."
+        return False, f"تعذر الوصول لبيانات السهم `{ticker}` (رمز الحالة {res.status_code})."
 
     data = res.json()
     chart = data.get("chart", {})
     results = chart.get("result")
     if not results:
-        err_desc = (chart.get("error") or {}).get("description", "الرمز غير موجود أو غير مدعوم.")
-        return False, f"لم يتم العثور على بيانات لـ `{ticker}`: {err_desc}"
+        err_desc = (chart.get("error") or {}).get("description", "رمز السهم غير موجود أو غير مدعوم.")
+        return False, f"لم يتم العثور على بيانات للسهم `{ticker}`: {err_desc}"
 
     item = results[0]
     meta = item.get("meta", {})
@@ -144,7 +161,7 @@ def fetch_chart_series(ticker: str, range_val="3mo", interval_val="1d"):
     lows = [float(l) for l in (quotes.get("low") or []) if l is not None]
 
     if not closes:
-        return False, f"لا توجد بيانات سعرية كافية لـ `{ticker}`."
+        return False, f"لا توجد بيانات سعرية كافية للسهم `{ticker}`."
 
     current_price = float(meta.get("regularMarketPrice") or closes[-1])
     prev_close = float(meta.get("chartPreviousClose") or (closes[-2] if len(closes) > 1 else current_price))
@@ -160,12 +177,13 @@ def fetch_chart_series(ticker: str, range_val="3mo", interval_val="1d"):
         "closes": closes,
     }
 
-def build_technical_report(title_line: str, info: dict, disclaimer: str):
+
+def build_stock_report(symbol: str, info: dict):
     closes = info["closes"]
     ma20 = sum(closes[-20:]) / min(len(closes), 20)
     ma50 = sum(closes[-50:]) / min(len(closes), 50)
     rsi14 = calc_rsi(closes, 14)
-    macd_val, signal_val, hist_val = calc_macd(closes)
+    macd_val, signal_val, _ = calc_macd(closes)
 
     price = info["current_price"]
     fmt = ".4f" if price < 1 else ".2f"
@@ -177,14 +195,14 @@ def build_technical_report(title_line: str, info: dict, disclaimer: str):
     else:
         trend = "حركة عرضية / تذبذب وانتظار تأكيد الاتجاه"
 
-    rsi_text = "غير متوفر"
-    if rsi14 is not None:
-        if rsi14 >= 70:
-            rsi_text = f"**{rsi14:.1f}** (تشبع شرائي محتمل)"
-        elif rsi14 <= 30:
-            rsi_text = f"**{rsi14:.1f}** (تشبع بيعي محتمل)"
-        else:
-            rsi_text = f"**{rsi14:.1f}** (منطقة متوازنة)"
+    if rsi14 is None:
+        rsi_text = "غير متوفر"
+    elif rsi14 >= 70:
+        rsi_text = f"**{rsi14:.1f}** (تشبع شرائي محتمل)"
+    elif rsi14 <= 30:
+        rsi_text = f"**{rsi14:.1f}** (تشبع بيعي محتمل)"
+    else:
+        rsi_text = f"**{rsi14:.1f}** (منطقة متوازنة)"
 
     if macd_val is not None and signal_val is not None:
         macd_pos = "إيجابي (فوق خط الإشارة)" if macd_val >= signal_val else "سلبي (تحت خط الإشارة)"
@@ -193,15 +211,98 @@ def build_technical_report(title_line: str, info: dict, disclaimer: str):
         macd_text = "غير متوفر لعدم كفاية الشموع"
 
     return (
-        f"{title_line}\n"
-        f"• السعر الحالي: **{price:{fmt}} {info['currency']}** ({info['change_pct']:+.2f}%)\n"
+        f"📈 **دراسة سهم: `{symbol}`** ({info['currency']})\n"
+        f"• السعر الحالي: **{price:{fmt}}** ({info['change_pct']:+.2f}%)\n"
         f"• متوسط 20 (MA20): **{ma20:{fmt}}** | متوسط 50 (MA50): **{ma50:{fmt}}**\n"
         f"• مدى 3 أشهر: أعلى **{info['high']:{fmt}}** — أدنى **{info['low']:{fmt}}**\n"
         f"• مؤشر RSI (14): {rsi_text}\n"
         f"• مؤشر MACD: {macd_text}\n"
         f"• القراءة الفنية: **{trend}**\n\n"
-        f"{disclaimer}"
+        f"💡 *ملاحظة: قراءة فنية مبسطة من بيانات السوق وليست توصية استثمارية.*"
     )
+
+
+def get_reliable_crypto_report(symbol: str):
+    sym = symbol.strip().upper()
+    if sym not in COIN_ID_MAP:
+        supported = ", ".join(sorted({k for k, v in COIN_ID_MAP.items() if len(k) <= 5}))
+        return False, f"⚠️ الرمز `{sym}` غير مضاف حالياً. الرموز المدعومة: `{supported}`."
+
+    cg_id, bn_pair = COIN_ID_MAP[sym]
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    cg_url = "https://api.coingecko.com/api/v3/coins/markets"
+    cg_params = {
+        "vs_currency": "usd",
+        "ids": cg_id,
+        "price_change_percentage": "24h",
+    }
+    cg_res = requests.get(cg_url, params=cg_params, headers=headers, timeout=20)
+    if cg_res.status_code != 200 or not cg_res.text.strip():
+        return False, f"⚠️ تعذر جلب بيانات السوق الحالية للعملة `{sym}`."
+
+    cg_data = cg_res.json()
+    if not isinstance(cg_data, list) or not cg_data:
+        return False, f"⚠️ لم يتم العثور على بيانات للعملة `{sym}`."
+
+    info = cg_data[0]
+    price_today = float(info.get("current_price") or 0.0)
+    change_24h = float(info.get("price_change_percentage_24h") or 0.0)
+    high_24h = float(info.get("high_24h") or price_today)
+    low_24h = float(info.get("low_24h") or price_today)
+    volume_24h = float(info.get("total_volume") or 0.0)
+    market_cap = float(info.get("market_cap") or 0.0)
+
+    denom = 1.0 + (change_24h / 100.0)
+    price_yesterday = (price_today / denom) if denom != 0 else price_today
+
+    buy_share_pct = None
+    sell_share_pct = None
+    trades_count_24h = None
+
+    try:
+        kl_url = "https://api.binance.com/api/v3/klines"
+        kl_params = {"symbol": bn_pair, "interval": "1h", "limit": 24}
+        kl_res = requests.get(kl_url, params=kl_params, headers=headers, timeout=15)
+        if kl_res.status_code == 200:
+            klines = kl_res.json()
+            if isinstance(klines, list) and klines:
+                total_quote_vol = sum(float(k[7]) for k in klines)
+                taker_buy_quote_vol = sum(float(k[10]) for k in klines)
+                trades_count_24h = sum(int(k[8]) for k in klines)
+
+                if total_quote_vol > 0:
+                    buy_share_pct = max(0.0, min(100.0, (taker_buy_quote_vol / total_quote_vol) * 100.0))
+                    sell_share_pct = 100.0 - buy_share_pct
+    except Exception:
+        pass
+
+    volatility_pct = ((high_24h - low_24h) / low_24h * 100.0) if low_24h > 0 else 0.0
+    fmt = ".4f" if price_today < 1 else ".2f"
+
+    if buy_share_pct is not None and sell_share_pct is not None:
+        flow_section = (
+            f"• **ضغط الشراء (متغير):** **{buy_share_pct:.1f}%** مقابل ضغط بيع **{sell_share_pct:.1f}%** (حسب حجم التنفيذ الفوري 24 ساعة)\n"
+            f"• **عدد الصفقات المنفذة (24 ساعة):** **{trades_count_24h:,}** صفقة *(يمثل عدد الصفقات المنفذة، وليس عدداً حصرياً لأشخاص منفردين)*\n"
+        )
+    else:
+        flow_section = "• **بيانات ضغط الشراء/البيع:** غير متاحة لحظياً من المصدر الثانوي، يُعتمد على سعر السوق وحجم التداول.\n"
+
+    report = (
+        f"🪙 **تحليل العملة: `{sym}`**\n\n"
+        f"💵 **الأسعار:**\n"
+        f"• سعر اليوم (الحالي): **{price_today:{fmt}} USD**\n"
+        f"• سعر أمس (تقديري من تغير 24h): **{price_yesterday:{fmt}} USD**\n"
+        f"• التغير خلال 24 ساعة: **{change_24h:+.2f}%**\n"
+        f"• مدى 24 ساعة: أعلى **{high_24h:{fmt}}** — أدنى **{low_24h:{fmt}}** (تذبذب متغير: **{volatility_pct:.2f}%**)\n\n"
+        f"📊 **السيولة والنشاط:**\n"
+        f"• حجم التداول (24 ساعة): **${volume_24h:,.0f}**\n"
+        f"• القيمة السوقية: **${market_cap:,.0f}**\n"
+        f"{flow_section}\n"
+        f"📌 *تنويه: الأسعار وحجوم التداول من واجهات سوق عامة؛ لا توجد جهة عامة تمنح إحصاءً دقيقاً 100% لعدد الأشخاص المشترين والبائعين في كل المنصات معاً، وهذه القراءة تحليلية وليست توصية استثمارية.*"
+    )
+    return True, report
+
 
 def fetch_transactions(address: str, limit: int = 500):
     headers = {"User-Agent": "Mozilla/5.0"}
@@ -259,6 +360,7 @@ def fetch_transactions(address: str, limit: int = 500):
     except Exception as e:
         return False, f"تعذر الاتصال بمصادر البيانات: {str(e)}"
 
+
 def fetch_token_transfers(address: str, limit: int = 200):
     headers = {"User-Agent": "Mozilla/5.0"}
     url = "https://api.etherscan.io/v2/api"
@@ -300,6 +402,7 @@ def fetch_token_transfers(address: str, limit: int = 200):
         pass
 
     return []
+
 
 def inspect_smart_contract(contract_addr: str):
     headers = {"User-Agent": "Mozilla/5.0"}
@@ -343,7 +446,24 @@ def inspect_smart_contract(contract_addr: str):
         "is_proxy": is_proxy,
     }
 
-def analyze_wallet_details(address: str, txs: list, token_txs: list):
+
+def compute_combined_risk(model_prob: float, info: dict, is_contract: bool) -> float:
+    total = max(info["total_txs"], 1)
+    fail_ratio = info["failed_count"] / total
+    diversity_ratio = info["counterparties_count"] / total
+
+    adjustment = 0.0
+    if fail_ratio > 0.15:
+        adjustment += 6.0
+    if diversity_ratio < 0.05 and total >= 20:
+        adjustment += 5.0
+    if is_contract:
+        adjustment -= 8.0
+
+    return max(1.0, min(99.0, model_prob + adjustment))
+
+
+def analyze_wallet_details(address: str, txs: list, token_txs: list, is_contract: bool = False):
     addr_lower = address.lower()
     sent_txs = [tx for tx in txs if tx.get("from", "").lower() == addr_lower]
     received_txs = [tx for tx in txs if tx.get("to", "").lower() == addr_lower]
@@ -393,9 +513,12 @@ def analyze_wallet_details(address: str, txs: list, token_txs: list):
     if "Total transactions (including tnx to create contract" in features.columns:
         features["Total transactions (including tnx to create contract"] = len(txs)
 
-    prob = float(model.predict_proba(features)[0][1]) * 100
+    model_prob = float(model.predict_proba(features)[0][1]) * 100
 
     notes = []
+    if is_contract:
+        notes.append("العنوان منشور كعقد ذكي / بروتوكول وليس محفظة فردية عادية.")
+
     if len(sent_txs) > len(received_txs) * 2 and len(sent_txs) > 5:
         notes.append("غلبة واضحة للمعاملات الصادرة مقارنة بالواردة.")
     elif len(received_txs) > len(sent_txs) * 2 and len(received_txs) > 5:
@@ -414,8 +537,8 @@ def analyze_wallet_details(address: str, txs: list, token_txs: list):
     if usdt_in > 0 or usdt_out > 0:
         notes.append(f"تدفق USDT في العينة: وارد {usdt_in:,.2f} | صادر {usdt_out:,.2f}.")
 
-    return {
-        "prob": prob,
+    info = {
+        "model_prob": model_prob,
         "total_txs": len(txs),
         "sent_count": len(sent_txs),
         "received_count": len(received_txs),
@@ -428,6 +551,9 @@ def analyze_wallet_details(address: str, txs: list, token_txs: list):
         "usdt_out": usdt_out,
         "notes": notes,
     }
+    info["prob"] = compute_combined_risk(model_prob, info, is_contract)
+    return info
+
 
 @bot.message_handler(commands=["start"])
 def welcome(message):
@@ -442,6 +568,7 @@ def welcome(message):
         "• لديك **3 فحوصات مجانية** للمحافظ (وللمشرف صلاحية غير محدودة).",
         parse_mode="Markdown",
     )
+
 
 @bot.message_handler(commands=["vip"])
 def make_vip(message):
@@ -461,6 +588,7 @@ def make_vip(message):
     except Exception:
         bot.reply_to(message, "❌ الصيغة الصحيحة: /vip 123456789")
 
+
 @bot.message_handler(commands=["stock"])
 def handle_stock(message):
     parts = message.text.strip().split()
@@ -471,18 +599,15 @@ def handle_stock(message):
     symbol = parts[1].upper()
     bot.reply_to(message, f"📊 جاري تحليل السهم `{symbol}` (السعر، المتوسطات، RSI، MACD)...", parse_mode="Markdown")
     try:
-        ok, res_data = fetch_chart_series(symbol, range_val="3mo", interval_val="1d")
+        ok, res_data = fetch_stock_series(symbol, range_val="3mo", interval_val="1d")
         if not ok:
             bot.reply_to(message, f"⚠️ {res_data}", parse_mode="Markdown")
             return
-        report = build_technical_report(
-            f"📈 **دراسة سهم: `{symbol}`**",
-            res_data,
-            "💡 *ملاحظة: قراءة فنية مبسطة من بيانات السوق وليست توصية استثمارية.*",
-        )
+        report = build_stock_report(symbol, res_data)
         bot.reply_to(message, report, parse_mode="Markdown")
     except Exception as e:
         bot.reply_to(message, f"⚠️ تعذر تحليل السهم حالياً: {str(e)}")
+
 
 @bot.message_handler(commands=["crypto"])
 def handle_crypto(message):
@@ -491,28 +616,24 @@ def handle_crypto(message):
         bot.reply_to(message, "📌 اكتب رمز العملة بعد الأمر، مثال:\n`/crypto BTC` أو `/crypto SOL`", parse_mode="Markdown")
         return
 
-    raw_sym = parts[1].upper()
-    ticker = CRYPTO_TICKER_MAP.get(raw_sym, raw_sym if raw_sym.endswith("-USD") else f"{raw_sym}-USD")
-    bot.reply_to(message, f"🪙 جاري تحليل العملة `{raw_sym}` (`{ticker}`)...", parse_mode="Markdown")
+    sym = parts[1].upper()
+    bot.reply_to(message, f"🪙 جاري جلب بيانات `{sym}` المحدثة...", parse_mode="Markdown")
     try:
-        ok, res_data = fetch_chart_series(ticker, range_val="3mo", interval_val="1d")
-        if not ok:
-            bot.reply_to(message, f"⚠️ {res_data}", parse_mode="Markdown")
-            return
-        report = build_technical_report(
-            f"🪙 **تحليل عملة رقمية: `{raw_sym}`** (`{ticker}`)",
-            res_data,
-            "⚠️ *ملاحظة: تحليل فني استرشادي لسوق العملات الرقمية عالي التقلب وليس نصيحة مالية.*",
-        )
-        bot.reply_to(message, report, parse_mode="Markdown")
+        ok, output = get_reliable_crypto_report(sym)
+        bot.reply_to(message, output, parse_mode="Markdown")
     except Exception as e:
         bot.reply_to(message, f"⚠️ تعذر تحليل العملة حالياً: {str(e)}")
+
 
 @bot.message_handler(commands=["contract"])
 def handle_contract(message):
     parts = message.text.strip().split()
     if len(parts) < 2:
-        bot.reply_to(message, "📌 أرسل عنوان العقد الذكي بعد الأمر، مثال:\n`/contract 0x6B175474E89094C44Da98b954EedeAC495271d0F`", parse_mode="Markdown")
+        bot.reply_to(
+            message,
+            "📌 أرسل عنوان العقد الذكي بعد الأمر، مثال:\n`/contract 0xdAC17F958D2ee523a2206206994597C13D831ec7`",
+            parse_mode="Markdown",
+        )
         return
 
     c_addr = parts[1].strip()
@@ -548,6 +669,7 @@ def handle_contract(message):
     except Exception as e:
         bot.reply_to(message, f"⚠️ تعذر فحص العقد حالياً: {str(e)}")
 
+
 @bot.message_handler(func=lambda message: True)
 def check_wallet(message):
     user_id = message.from_user.id
@@ -582,10 +704,17 @@ def check_wallet(message):
         bot.reply_to(message, f"⚠️ تعذر جلب البيانات: {payload}")
         return
 
+    is_contract = False
+    try:
+        c_info = inspect_smart_contract(address)
+        is_contract = bool(c_info.get("has_code"))
+    except Exception:
+        pass
+
     token_txs = fetch_token_transfers(address, limit=200)
 
     try:
-        info = analyze_wallet_details(address, payload, token_txs)
+        info = analyze_wallet_details(address, payload, token_txs, is_contract=is_contract)
     except Exception as e:
         bot.reply_to(message, f"⚠️ حدث خطأ أثناء تحليل النموذج: {str(e)}")
         return
@@ -604,7 +733,7 @@ def check_wallet(message):
 
     result = (
         f"{header}\n"
-        f"📊 مؤشر الاحتيال التقديري: **{prob:.1f}%**\n\n"
+        f"📊 مؤشر المخاطر التقديري: **{prob:.1f}%** *(النموذج الأساسي: {info['model_prob']:.1f}%)*\n\n"
         f"📋 **تفاصيل النشاط (حتى {info['total_txs']} معاملة):**\n"
         f"• الصادرة: **{info['sent_count']}** | الواردة: **{info['received_count']}** | الفاشلة: **{info['failed_count']}**\n"
         f"• حجم ETH في العينة: **{info['eth_volume']:.4f} ETH**\n"
@@ -618,6 +747,7 @@ def check_wallet(message):
 
     bot.reply_to(message, result, parse_mode="Markdown")
 
+
 @bot.callback_query_handler(func=lambda call: call.data == "subscribe")
 def show_payment(call):
     msg = (
@@ -626,6 +756,7 @@ def show_payment(call):
         f"2️⃣ أرسل لقطة شاشة للتحويل مع رقم حسابك (ID): `{call.from_user.id}` إلى حساب الدعم الخاص بنا لتفعيل اشتراكك فوراً."
     )
     bot.send_message(call.message.chat.id, msg, parse_mode="Markdown")
+
 
 print("✅ البوت يعمل الآن 24/7...")
 bot.infinity_polling()
